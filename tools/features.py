@@ -44,7 +44,11 @@ def compute_features(raw) -> np.ndarray:
     o, h, l, c, v, a, n = (raw[..., 1:, i] for i in range(7))
     prev_c = raw[..., :-1, 3]
 
-    if (np.stack([o, h, l, c, a, prev_c]) <= 0).any() or (v <= 0).any() or (n <= 0).any():
+    if (
+        (np.stack([o, h, l, c, a, prev_c]) <= 0).any()
+        or (v <= 0).any()
+        or (n <= 0).any()
+    ):
         raise ValueError("Prix, volume ou barCount <= 0 dans les barres")
 
     rng = h - l
