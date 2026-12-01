@@ -4,7 +4,8 @@ services:
 
 # ─── IB Gateway ───────────────────────────────────────────────
   ib-gateway:
-    image: ghcr.io/gnzsnz/ib-gateway:latest
+    # "stable" plutôt que "latest" : pas de changement de version surprise.
+    image: ghcr.io/gnzsnz/ib-gateway:stable
     restart: always
     env_file: .env
     environment:
@@ -19,40 +20,81 @@ services:
     networks:
       - trading-net
 
-  # ─── API Modèle ───────────────────────────────────────────────
+# ─── API Modèle (un seul modèle, partagé par tous les bots) ───
   model-api:
     container_name: ModelApi
     image: model-api
+    build:
+      context: .                # racine du repo : nécessaire pour copier tools/
+      dockerfile: model_api/Dockerfile
     restart: always
     volumes:
-      - ./models/nvda:/app/models:ro    # montage en lecture seule
+      - ./models/basket:/app/models:ro    # intraday_transformer.keras + meta.json
     environment:
-      MODEL_PATH:  /app/models/nvda_transformer.keras
-      SCALER_PATH: /app/models/scaler.pkl
+      MODEL_PATH: /app/models/intraday_transformer.keras
+      META_PATH:  /app/models/meta.json
+      # THRESHOLD_BPS: "5"      # décommente pour surcharger le seuil du meta.json
     ports:
-      - "127.0.0.1:5000:5000"    # accessible depuis l'hôte pour debug
+      - "127.0.0.1:5000:5000"
     networks:
       - trading-net
-    # healthcheck:
-    #   test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
-    #   interval: 5s
-    #   timeout: 5s
-    #   retries: 5
-    #   start_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
 
-  # ─── Bot de trading ───────────────────────────────────────────
-  bot:
-    container_name: TradingBot
-    build: ./bot
+# ─── Bot de trading : UNE instance par symbole ────────────────
+  bot-nvda:
+    container_name: TradingBot-NVDA
+    image: trading-bot
+    build:
+      context: .
+      dockerfile: bot/Dockerfile
     restart: always
-    environment:
+    depends_on:
+      model-api:
+        condition: service_healthy
+      ib-gateway:
+        condition: service_started
+    volumes:
+      - bot-state:/data         # état des positions + journal trades.csv (survit aux redémarrages)
+    environment: &bot-env
       IB_HOST:       ib-gateway
-      IB_PORT:       4004           # paper
-      IB_CLIENT_ID:  10
+      IB_PORT:       4004       # paper
       MODEL_API_URL: http://model-api:5000
+      ORDERS_ENABLED: ${ORDERS_ENABLED:-false}   # false = dry-run : trades SIMULÉS, aucun ordre envoyé
+      ORDER_QTY:      ${ORDER_QTY:-100}          # 100 actions : en dessous, le minimum de commission écrase tout
+      MAX_POSITION:   ${MAX_POSITION:-100}
+      COMMISSION_PLAN: ${COMMISSION_PLAN:-tiered}
+      SLIPPAGE_BPS:   ${SLIPPAGE_BPS:-2}
+      # LIVE_CONFIRM volontairement absent : à ajouter à la main pour un compte réel
       SYMBOL:        NVDA
+      IB_CLIENT_ID:  10         # DOIT être unique par instance du bot
+    stop_grace_period: 45s
     networks:
       - trading-net
+
+  # Pour ajouter un titre : copie ce bloc (le symbole doit être dans l'univers d'entraînement).
+  # bot-aapl:
+  #   container_name: TradingBot-AAPL
+  #   image: trading-bot
+  #   restart: always
+  #   depends_on:
+  #     model-api: { condition: service_healthy }
+  #   volumes:
+  #     - bot-state:/data
+  #   environment:
+  #     <<: *bot-env
+  #     SYMBOL: AAPL
+  #     IB_CLIENT_ID: 11
+  #   stop_grace_period: 45s
+  #   networks:
+  #     - trading-net
+
+volumes:
+  bot-state:
 
 networks:
   trading-net:

@@ -1,193 +1,79 @@
-# Financial Bot — NVDA Transformer
+# financial-bot
 
-## Structure
+Bot de trading intraday sur actions US via Interactive Brokers (IB Gateway), avec un modèle
+Transformer entraîné en commun sur un panier d'actions.
+
+> **Avertissement.** Ce projet est un banc d'essai. Rien ne garantit qu'il existe un edge exploitable.
+> Le bot démarre en **dry-run** (trades simulés), sur un compte **paper**. Le modèle ne doit passer
+> à l'argent réel que si `edge_demonstrated` vaut `true` dans `models/basket/meta.json`, après plusieurs
+> semaines de paper trading cohérentes avec le walk-forward.
+
+## Architecture
+
 ```
-financial-bot/
-├── docker-compose.yml
-├── .env                        ← credentials IB (host, port, client_id)
-├── models/
-│   ├── nvda_transformer.keras  ← entraîné par model_training
-│   └── scaler.pkl              ← fit sur les 32 dernières barres
-├── model-api/                 ← Flask API qui expose /predict & /health
-│   ├── Dockerfile
-│   ├── api_model.py
-│   └── requirements.txt
-├── bot/                       ← trading loop (paper trading par défaut)
-│   ├── bot.py
-│   └── requirements.txt
-└── data/                      ← historique OHLCV (optionnel, ex: NVDA_10min_2years.csv)
+tools/            code partagé : features, coûts IBKR, univers, PositionalEncoding
+model_training/   collecte des données + entraînement (laptop, pas dans Docker)
+model_api/        API Flask (gunicorn) : barres -> rendement prédit sur H barres
+bot/              un bot par symbole : exécute le signal, sortie à heure fixe
+models/basket/    intraday_transformer.keras + meta.json (produits par l'entraînement)
 ```
 
-## Prérequis
+## Stratégie
 
-1. Avoir entraîné le modèle et récupéré les fichiers :
-   - `nvda_transformer.keras`
-   - `scaler.pkl`
+Toutes les 10 min, à la clôture d'une barre, le modèle prédit le rendement sur **H barres** (H=6 : 1 h).
+Si le signal est BUY et que le bot est à plat : achat au marché. Sortie au marché H barres plus tard,
+**avant 15:50 New York**. Long-only, une position à la fois, jamais de position la nuit.
 
-   Copie-les dans le dossier `models/` :
-   ```bash
-   cp models/nvda_transformer.keras financial-bot/models/
-   cp models/scaler.pkl               financial-bot/models/
-   ```
-
-2. Renseigner le fichier `.env` avec les credentials IB :
-   ```env
-   IB_HOST=ib-gateway
-   IB_PORT=4002           # paper trading (4001 pour live)
-   IB_CLIENT_ID=10
-   MODEL_API_URL=http://model-api:5000
-   SYMBOL=NVDA
-   ```
-
-## Démarrage
+## Utilisation
 
 ```bash
-# Premier lancement (build des images)
-docker compose up --build
+pip install -r model_training/requirements.txt
 
-# Lancement en arrière-plan
-docker compose up -d
+# 1. Collecter l'historique (IB Gateway paper doit tourner ; reprenable, ~1h30 pour 25 symboles)
+python model_training/basket/collect_basket.py
 
-# Logs du bot
-docker compose logs -f bot
+# 2. Évaluer en walk-forward : LA question est « y a-t-il un edge ? »
+MODE=eval HORIZONS=3,6,12 python model_training/basket/train_basket.py
 
-# Logs de l'API modèle
-docker compose logs -f model-api
+# 3. Entraîner le modèle de production
+MODE=final FINAL_HORIZON=6 python model_training/basket/train_basket.py   # ou MODE=all pour 2 + 3
+
+# 4. Lancer (dry-run par défaut)
+docker compose build
+docker compose up -d model-api ib-gateway
+curl localhost:5000/health
+docker compose up -d bot-nvda && docker compose logs -f bot-nvda
 ```
 
-## Tester l'API modèle manuellement
+Variables utiles de l'entraînement : `SYMBOLS`, `HOLDOUT` (titres jamais vus), `TARGET_SYMBOL`,
+`HORIZONS`, `N_FOLDS`, `EPOCHS`, `TRAIN_STRIDE`, `ORDER_QTY`, `COMMISSION_PLAN` (`tiered`/`fixed`),
+`SLIPPAGE_BPS`. Pour tester vite : peu de symboles et `EPOCHS=10`.
 
-```bash
-# Health check
-curl http://localhost:5000/health
+## Lire les résultats du walk-forward
 
-# Prédiction (7 features × 32 barres = 224 valeurs)
-curl -X POST http://localhost:5000/predict \
-  -H "Content-Type: application/json" \
-  -d '{
-    "bars": [
-      [130.0, 131.5, 129.8, 130.9, 150000, 130.5, 420],
-      ... (32 barres totales)
-    ]
-  }'
-```
+Chaque modèle (ridge = baseline linéaire, transformer) est évalué sur des périodes jamais vues, avec :
+IC (corrélation de rang prédiction/réalisé, t-stat par grappes de jours), trades simulés avec la vraie
+structure de coûts (commission avec minimum par ordre + slippage), et verdict **EDGE DÉMONTRÉ** qui exige :
+t > 2, net moyen par trade > 0, net positif dans au moins 75 % des plis, et net > 0 sur les titres jamais vus.
+Si le ridge ne trouve rien, le transformer n'a probablement rien à trouver non plus.
 
-## Mettre à jour le modèle
+## Passer en paper trading avec ordres
 
-Après réentraînement, copie les nouveaux fichiers dans `models/` et redémarre uniquement le service model-api :
+Dans `.env` : `ORDERS_ENABLED=true`. Le bot refuse de démarrer avec les ordres activés sur un compte
+réel sauf si `LIVE_CONFIRM=yes`. Journal des trades et commissions réelles :
+`docker compose exec bot-nvda cat /data/trades.csv`.
+Un bot par symbole : copie le bloc commenté dans `docker-compose.yml` (symbole + `IB_CLIENT_ID` uniques).
 
-```bash
-docker compose restart model-api
-```
+## Coûts : à vérifier dans TA grille IBKR
 
-Le bot continue de tourner sans interruption.
+Le modèle de coût (`tools/costs.py`) reprend les tarifs publics (Tiered 0,0035 $/action, minimum 0,35 $
+par ordre ; Fixed 0,005 $/action, minimum 1 $). Il n'inclut ni les frais d'échange/réglementaires ni
+l'abonnement de données. À 1 action, le minimum de commission représente des dizaines de points de base :
+d'où `ORDER_QTY=100` par défaut.
 
-## Paper vs Live Trading
+## Limites connues
 
-Par défaut, le bot est en **paper trading** (ordres simulés). Les signaux sont loggués mais non exécutés.
-
-### Passer au live trading :
-
-1. Dans `docker-compose.yml` ou `.env`, changer :
-   ```yaml
-   TRADING_MODE: live      # optionnel si déjà via .env
-   IB_PORT: 4001           # switch de paper→live
-   ```
-
-2. Dans `bot/bot.py`, décommenter les lignes d'exécution des ordres (section `handle_signal`) :
-   ```python
-   if signal == "BUY":
-       order = MarketOrder("BUY", 1)  # <--- décommenter
-       trade = ib.placeOrder(contract, order)
-   ```
-
-## Comment ça marche
-
-1. **Dataflow :**
-   - Le bot demande 32 barres de 10 min (6h d'historique) à Interactive Brokers
-   - Chaque barre a 7 features : Open, High, Low, Close, Volume, OI, IV
-
-2. **Prédiction (model-api) :**
-   - L'API Flask enveloppe le modèle Transformer
-   - Format attendu : `{"bars": [[o,h,l,c,v,oi,iv], ...]}` (32 × 7 = 224 valeurs)
-   - Retour : `"signal": "BUY" | "SELL" | "HOLD"`, prix actuel et prédit
-
-3. **Action (bot) :**
-   - Si signal BUY → acheter (optionnel en paper trading)
-   - Si signal SELL → vendre toutes les positions (optionnel)
-   - Sinon → rester neutre
-
-## Entraînement du modèle
-
-Optionnel pour commencer, mais recommandé :
-
-```bash
-# Activer venv & pip install requirements.txt
-python model_training/nvda_transformer.py
-# Génère models/nvda_transformer.keras et models/scaler.pkl
-```
-
-Copie ensuite les fichiers dans `financial-bot/models/` (voir plus haut).
-
-## Données historiques
-
-Le bot peut aussi s'entraîner sur des données locales si tu n'as pas accès au marché en direct :
-
-- Copie un fichier `.csv` (ex: `NVDA_10min_2years.csv`) dans `financial-bot/data/`
-- Lance l'entraînement via `python -m model_training.nvda_transformer --data_file data/NVDA_10min_2years.csv`
-
-## Démarrage
-
-```bash
-# Premier lancement (build des images)
-docker compose up --build
-
-# Lancement normal
-docker compose up -d
-
-# Voir les logs du bot
-docker compose logs -f bot
-
-# Voir les logs de l'API modèle
-docker compose logs -f model-api
-```
-
-## Tester l'API modèle manuellement
-
-```bash
-# Health check
-curl http://localhost:5000/health
-
-# Prédiction (remplace les valeurs par de vraies barres)
-curl -X POST http://localhost:5000/predict \
-  -H "Content-Type: application/json" \
-  -d '{
-    "bars": [
-      [130.0, 131.5, 129.8, 130.9, 150000, 130.5, 420],
-      ...
-    ]
-  }'
-```
-
-## Mettre à jour le modèle
-
-Après réentraînement, copie les nouveaux fichiers dans `models/` et redémarre
-uniquement le service model-api :
-
-```bash
-cp nvda_transformer.keras trading/models/
-cp scaler.pkl             trading/models/
-docker compose restart model-api
-```
-
-Le bot continue de tourner sans interruption.
-
-## Passer en live trading
-
-Dans `docker-compose.yml`, changer :
-```yaml
-TRADING_MODE: live
-IB_PORT: 4001
-```
-
-Et dans `bot/bot.py`, décommenter les lignes `MarketOrder`.
+- Les features n'incluent pas l'heure de la journée.
+- Les signaux SELL ne ferment rien (seule la sortie à heure fixe est backtestée).
+- Les symboles du panier sont corrélés : le gain en données est inférieur au nombre de titres.
+- `ib_insync` n'est plus maintenu.
