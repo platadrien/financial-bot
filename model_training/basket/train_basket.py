@@ -1,20 +1,21 @@
 """
-Entraînement commun sur un panier d'actions, évalué en walk-forward.
+Entraînement commun sur un panier d'actions, évalué en walk-forward (v2).
 
-MODE=eval  : walk-forward uniquement (le plus important : « y a-t-il un edge ? »)
+MODE=eval  : walk-forward uniquement (« y a-t-il un edge ? »)
 MODE=final : entraîne et sauvegarde le modèle de production (FINAL_HORIZON)
 MODE=all   : les deux (défaut)
 
-Ce que fait l'évaluation, et pourquoi :
-  - split par DATE (jamais par titre) + purge de 2 jours : deux actions réagissent
-    aux mêmes nouvelles le même jour, séparer par titre ferait fuir de l'information
-  - HOLDOUT : titres jamais vus à l'entraînement, pour tester la généralisation
-  - baseline ridge à côté du transformer : si un modèle linéaire ne trouve rien,
-    le transformer n'a probablement rien à trouver non plus
-  - trades simulés avec détention de H barres, sortie à heure fixe, coûts réels
-    (commission avec minimum par ordre + slippage), jamais de position la nuit
-  - significativité par IC poolé (rangs globaux) avec erreur-type par grappes de jours :
-    robuste à la corrélation entre titres et entre barres voisines, sans biais de petit échantillon
+Changements par rapport à la v1 :
+  1. Exécution réaliste : signal calculé à la clôture de la barre e, entrée à l'OUVERTURE
+     de la barre e+1, sortie à l'ouverture de la barre e+1+H (et avant 15:50).
+  2. Alpha = rendement du trade moins le rendement moyen non conditionnel du titre
+     (sur la période de test) : on ne récompense plus la dérive haussière du marché.
+  3. IC calculé sur les z-scores (direction pure), sans que la volatilité des titres domine.
+  4. IC clusterisé par jour (comme avant) + bootstrap par jour sur l'alpha net par trade.
+  5. Test de stress : coûts avec slippage doublé.
+  6. Vraie courbe de capital par jour (chronologique) et Sharpe net annualisé journalier.
+  7. Seuil de significativité corrigé pour les comparaisons multiples (Bonferroni).
+  8. Critère d'edge durci : t-stat, alpha net > 0 (IC bootstrap), stress positif, plis, holdout.
 """
 
 import json
@@ -22,6 +23,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from statistics import NormalDist
 
 import matplotlib
 
@@ -53,45 +55,46 @@ from tools.positionnal_encoding import PositionalEncoding  # noqa: E402
 from tools.universe import DEFAULT_HOLDOUT, DEFAULT_SYMBOLS  # noqa: E402
 
 
-# ===================== Configuration (variables d'environnement) =====================
+# ===================== Configuration =====================
 def env_list(name, default):
     return [x.strip().upper() for x in os.getenv(name, default).split(",") if x.strip()]
 
 
 SYMBOLS = env_list("SYMBOLS", ",".join(DEFAULT_SYMBOLS))
 HOLDOUT = env_list("HOLDOUT", ",".join(DEFAULT_HOLDOUT))
-TARGET_SYMBOL = os.getenv(
-    "TARGET_SYMBOL", "NVDA"
-).upper()  # celui que tu trades en priorité
-HORIZONS = [
-    int(x) for x in os.getenv("HORIZONS", "6").split(",") if x.strip()
-]  # en barres de 10 min
+TARGET_SYMBOL = os.getenv("TARGET_SYMBOL", "NVDA").upper()
+HORIZONS = [int(x) for x in os.getenv("HORIZONS", "6").split(",") if x.strip()]
 FINAL_HORIZON = int(os.getenv("FINAL_HORIZON", "6"))
 MODE = os.getenv("MODE", "all")
 MODEL_DIR = os.getenv("MODEL_DIR", "basket")
 
 N_FOLDS = int(os.getenv("N_FOLDS", "3"))
 EPOCHS = int(os.getenv("EPOCHS", "25"))
-TRAIN_STRIDE = int(
-    os.getenv("TRAIN_STRIDE", "3")
-)  # 1 barre sur 3 : les fenêtres se chevauchent à 97 %
-TOP_FRAC = float(
-    os.getenv("TOP_FRAC", "0.2")
-)  # on n'achète que le top 20 % des prédictions (seuil fixé sur val)
+TRAIN_STRIDE = int(os.getenv("TRAIN_STRIDE", "3"))
+TOP_FRAC = float(os.getenv("TOP_FRAC", "0.2"))
 
 ORDER_QTY = int(os.getenv("ORDER_QTY", "100"))
 PLAN = os.getenv("COMMISSION_PLAN", "tiered")
 SLIPPAGE_BPS = float(os.getenv("SLIPPAGE_BPS", "2.0"))  # par côté, hors commissions
+STRESS_MULT = float(
+    os.getenv("STRESS_MULT", "2.0")
+)  # multiplicateur du slippage (test de stress)
+N_BOOT = int(os.getenv("N_BOOT", "2000"))
 
 SEED = 42
 VAL_FRAC = 0.12
 PURGE_DAYS = 2
 BAR_MIN = 10
-LAST_EXIT_START = (
-    15 * 60 + 40
-)  # la barre de sortie démarre au plus tard à 15:40 (sortie à 15:50)
+LAST_EXIT_MIN = (
+    15 * 60 + 50
+)  # la sortie (ouverture de la barre e+1+H) a lieu au plus tard à 15:50
 ALL_H = sorted(set(HORIZONS) | {FINAL_HORIZON})
 HMAX = max(ALL_H)
+N_TESTS = max(
+    len(HORIZONS) * 2, 1
+)  # horizons x modèles : sert à la correction de Bonferroni
+T_CRIT = max(2.0, NormalDist().inv_cdf(1 - 0.025 / N_TESTS))
+DROP_KEYS = {"net_curve", "daily"}  # non sérialisés dans le JSON
 
 tf.keras.utils.set_random_seed(SEED)
 
@@ -115,32 +118,42 @@ def load_symbol(sym):
 
 
 def build_samples(df):
-    """Fenêtres, features et cibles d'UN symbole (on ne mélange jamais deux symboles dans une fenêtre)."""
+    """
+    Fenêtres, features et cibles d'UN symbole.
+    Le signal est connu à la clôture de la barre e. On entre à open[e+1], on sort à open[e+1+H].
+    """
     raw = df[RAW_COLS].to_numpy(dtype=np.float64)
-    n = len(raw) - N_RAW - HMAX
+    n = len(raw) - N_RAW - HMAX - 1
     if n < 200:
         return None
     local = df["date"].dt.tz_convert("America/New_York")
     minute = (local.dt.hour * 60 + local.dt.minute).to_numpy()
     ymd = (local.dt.year * 10000 + local.dt.month * 100 + local.dt.day).to_numpy()
     ts = df["date"].dt.tz_convert("UTC").dt.tz_localize(None).to_numpy()
+    opn = df["open"].to_numpy(dtype=np.float64)
 
     windows = sliding_window_view(raw, N_RAW, axis=0)[:n].transpose(0, 2, 1)
     e = np.arange(n) + WINDOW  # dernière barre de chaque fenêtre
-    close = raw[:, 3]
+    entry_px = opn[e + 1]
+    bar = np.timedelta64(BAR_MIN, "m")
+    contiguous_entry = (
+        ts[e + 1] - ts[e]
+    ) == bar  # la barre d'entrée suit immédiatement le signal
+
     out = {
         "X": compute_features(windows).astype(np.float32),
         "ymd": ymd[e],
-        "price": close[e],
+        "price": entry_px,
         "s_local": np.arange(n),
         "last_raw": raw[-N_RAW:],
     }
     for H in ALL_H:
-        out[f"y{H}"] = close[e + H] / close[e] - 1
-        # cible valide : barre de sortie exactement H barres plus tard (pas de trou, pas de nuit)
-        # ET sortie avant 15:50 (le bot est à plat chaque soir)
-        out[f"v{H}"] = ((ts[e + H] - ts[e]) == np.timedelta64(H * BAR_MIN, "m")) & (
-            minute[e + H] <= LAST_EXIT_START
+        out[f"y{H}"] = opn[e + 1 + H] / entry_px - 1
+        # valide : pas de trou entre entrée et sortie, pas de nuit, sortie avant 15:50
+        out[f"v{H}"] = (
+            contiguous_entry
+            & ((ts[e + 1 + H] - ts[e + 1]) == np.timedelta64(H * BAR_MIN, "m"))
+            & (minute[e + 1 + H] <= LAST_EXIT_MIN)
         )
     return out
 
@@ -179,7 +192,7 @@ def load_all():
     D["last_raw"] = {names[i]: p["last_raw"] for i, p in enumerate(parts)}
     hold_ids = [i for i, s in enumerate(names) if s in HOLDOUT]
     if len(hold_ids) >= len(names):
-        hold_ids = []  # il faut au moins un titre pour entraîner
+        hold_ids = []
     D["is_hold"] = np.isin(D["sym"], hold_ids)
     D["hold_names"] = [names[i] for i in hold_ids]
     return D
@@ -248,9 +261,7 @@ def build_model():
     x = transformer_encoder(x, head_size=16, num_heads=4, ff_dim=64, dropout=0.2)
     x = transformer_encoder(x, head_size=16, num_heads=4, ff_dim=64, dropout=0.2)
     pooled = layers.GlobalAveragePooling1D()(x)
-    last = layers.Flatten()(
-        layers.Cropping1D(cropping=(WINDOW - 1, 0))(x)
-    )  # barre la plus récente
+    last = layers.Flatten()(layers.Cropping1D(cropping=(WINDOW - 1, 0))(x))
     x = layers.Concatenate()([pooled, last])
     x = layers.Dense(32, activation="relu")(x)
     x = layers.Dropout(0.2)(x)
@@ -280,7 +291,8 @@ def fit_transformer(Xtr, ytr, Xva, yva):
         verbose=0,
     )
     print(
-        f"    transformer : {len(hist.history['loss'])} epochs, meilleure val_loss {min(hist.history['val_loss']):.4f}"
+        f"    transformer : {len(hist.history['loss'])} epochs, "
+        f"meilleure val_loss {min(hist.history['val_loss']):.4f}"
     )
     return model, hist
 
@@ -303,12 +315,13 @@ def fit_ridge(Xtr, ytr, Xva, yva):
 
 
 # ===================== 4. Simulation de trades et métriques =====================
-def simulate(idx, pred, H, thr):
+def simulate(idx, pred, H, thr, sym_mean):
     """
     Long-only, une position par symbole à la fois, détention de H barres puis sortie.
-    Même logique que le bot : jamais de position qui se chevauche.
+    Retourne, par trade : brut, coût, coût sous stress, alpha brut (brut - dérive du titre),
+    P&L en dollars, jour.
     """
-    gross, cost, usd, sids = [], [], [], []
+    gross, cost, cost_x, alpha, usd, days = [], [], [], [], [], []
     next_free = {}
     y = D[f"y{H}"]
     for j in np.where(pred > thr)[0]:
@@ -316,24 +329,23 @@ def simulate(idx, pred, H, thr):
         sid, s = int(D["sym"][i]), int(D["s_local"][i])
         if s < next_free.get(sid, -1):
             continue
-        next_free[sid] = s + H
+        next_free[sid] = s + H + 1  # la sortie tombe à l'ouverture de la barre s+1+H
         price, r = float(D["price"][i]), float(y[i])
-        c_bps = round_trip_cost_bps(ORDER_QTY, price, PLAN, SLIPPAGE_BPS)
+        c = round_trip_cost_bps(ORDER_QTY, price, PLAN, SLIPPAGE_BPS)
+        cx = round_trip_cost_bps(ORDER_QTY, price, PLAN, SLIPPAGE_BPS * STRESS_MULT)
         gross.append(r * 1e4)
-        cost.append(c_bps)
-        usd.append((r * 1e4 - c_bps) / 1e4 * ORDER_QTY * price)
-        sids.append(sid)
-    return np.array(gross), np.array(cost), np.array(usd)
+        cost.append(c)
+        cost_x.append(cx)
+        alpha.append((r - sym_mean[sid]) * 1e4)
+        usd.append((r * 1e4 - c) / 1e4 * ORDER_QTY * price)
+        days.append(int(D["day"][i]))
+    return tuple(np.array(a) for a in (gross, cost, cost_x, alpha, usd, days))
 
 
 def rank_products(pred, ret):
     """
-    Produits des rangs centrés-réduits (rangs GLOBAUX sur tout l'échantillon).
-    Leur moyenne = corrélation de Spearman poolée.
-
-    Pourquoi pas un IC calculé jour par jour : sur ~30 points par jour, des séries lissées
-    qui se chevauchent subissent un biais négatif (retrait de la moyenne sur petit échantillon).
-    Mesuré sur du bruit pur : IC journalier moyen = -0,25 (t = -14) au lieu de 0.
+    Produits des rangs centrés-réduits (rangs GLOBAUX). Leur moyenne = Spearman poolé.
+    (Un IC jour par jour est biaisé négativement sur de petits échantillons lissés.)
     """
     rp = pd.Series(pred).rank().to_numpy()
     rr = pd.Series(ret).rank().to_numpy()
@@ -341,7 +353,7 @@ def rank_products(pred, ret):
 
 
 def cluster_ic(prods, days):
-    """IC moyen et t-stat avec erreur-type par grappes de jours (robuste à la corrélation entre titres et barres)."""
+    """IC moyen et t-stat avec erreur-type par grappes de jours."""
     n = len(prods)
     ic = float(prods.mean())
     g = pd.Series(prods).groupby(days).agg(["sum", "count"])
@@ -349,8 +361,37 @@ def cluster_ic(prods, days):
     return ic, (ic / se if se > 0 else float("nan")), int(len(g))
 
 
+def day_bootstrap(values, days, n_boot=N_BOOT, seed=SEED):
+    """Bootstrap par jour de la moyenne par trade. Retourne (moyenne, borne basse 2,5 %, borne haute 97,5 %)."""
+    if len(values) == 0:
+        return 0.0, 0.0, 0.0
+    g = pd.DataFrame({"v": values, "d": days}).groupby("d")["v"].agg(["sum", "count"])
+    s, c = g["sum"].to_numpy(), g["count"].to_numpy()
+    rng = np.random.default_rng(seed)
+    pick = rng.integers(0, len(s), size=(n_boot, len(s)))
+    means = s[pick].sum(axis=1) / c[pick].sum(axis=1)
+    return (
+        float(values.mean()),
+        float(np.quantile(means, 0.025)),
+        float(np.quantile(means, 0.975)),
+    )
+
+
+def daily_sharpe(usd, trade_days, test_days):
+    """Sharpe net annualisé sur le P&L journalier (les jours sans trade comptent comme 0)."""
+    daily = pd.Series(0.0, index=np.sort(np.unique(test_days)))
+    if len(usd):
+        daily = daily.add(
+            pd.Series(usd).groupby(trade_days).sum(), fill_value=0.0
+        ).sort_index()
+    sd = daily.std()
+    sharpe = float(daily.mean() / sd * np.sqrt(252)) if sd > 0 else 0.0
+    return sharpe, daily
+
+
 def subset_stats(H, folds, sym_mask):
-    prods, pdays, gross, cost, usd, fold_net, rets = [], [], [], [], [], [], []
+    prods, pdays, rets = [], [], []
+    G, C, CX, A, U, TD, test_days, fold_alpha = [], [], [], [], [], [], [], []
     for f in folds:
         sel = sym_mask[D["sym"][f["te"]]]
         if not sel.any():
@@ -358,18 +399,27 @@ def subset_stats(H, folds, sym_mask):
         idx, p = f["te"][sel], f["pred"][sel]
         r = D[f"y{H}"][idx]
         rets.append(r)
-        prods.append(rank_products(p, r))
+        prods.append(rank_products(f["z"][sel], f["zy"][sel]))  # IC sur z-scores
         pdays.append(D["day"][idx])
-        g, c, u = simulate(idx, p, H, f["thr"])
-        gross.append(g)
-        cost.append(c)
-        usd.append(u)
-        fold_net.append(float(u.sum()))
+        test_days.append(D["day"][idx])
+        sym_mean = {
+            int(s): float(r[D["sym"][idx] == s].mean())
+            for s in np.unique(D["sym"][idx])
+        }
+        g, c, cx, a, u, d = simulate(idx, p, H, f["thr"], sym_mean)
+        G.append(g), C.append(c), CX.append(cx), A.append(a), U.append(u), TD.append(d)
+        fold_alpha.append(float((a - c).sum()) if len(a) else 0.0)
     if not prods:
         return None
-    gross, cost, usd = np.concatenate(gross), np.concatenate(cost), np.concatenate(usd)
+    gross, cost, cost_x, alpha, usd, tdays = (
+        np.concatenate(x) for x in (G, C, CX, A, U, TD)
+    )
     n_tr = len(gross)
     ic, t, n_days = cluster_ic(np.concatenate(prods), np.concatenate(pdays))
+    net = gross - cost
+    alpha_net = alpha - cost  # rendement net de coûts ET de la dérive du titre
+    a_mean, a_lo, a_hi = day_bootstrap(alpha_net, tdays)
+    sharpe, daily = daily_sharpe(usd, tdays, np.concatenate(test_days))
     return {
         "ic": ic,
         "t_stat": float(t),
@@ -377,22 +427,36 @@ def subset_stats(H, folds, sym_mask):
         "trades": int(n_tr),
         "gross_bps": float(gross.mean()) if n_tr else 0.0,
         "cost_bps": float(cost.mean()) if n_tr else 0.0,
-        "net_bps": float((gross - cost).mean()) if n_tr else 0.0,
+        "net_bps": float(net.mean()) if n_tr else 0.0,
+        "net_stress_bps": float((gross - cost_x).mean()) if n_tr else 0.0,
+        "alpha_net_bps": a_mean,
+        "alpha_net_ci": [a_lo, a_hi],
         "net_usd": float(usd.sum()),
-        "folds_positive": int(sum(x > 0 for x in fold_net)),
-        "n_folds": len(fold_net),
+        "sharpe_daily": sharpe,
+        "max_drawdown_usd": float((daily.cumsum() - daily.cumsum().cummax()).min()),
+        "folds_positive": int(sum(x > 0 for x in fold_alpha)),
+        "n_folds": len(fold_alpha),
         "uncond_bps": float(np.concatenate(rets).mean() * 1e4),
-        "net_curve": (gross - cost).tolist(),
+        "net_curve": net.tolist(),
+        "daily": daily,
     }
 
 
 def has_edge(s_all, s_hold):
-    """Critère strict. Un seul des trois qui échoue = pas d'edge démontré."""
+    """
+    Critère strict : tout doit passer.
+      - IC significatif (seuil corrigé des comparaisons multiples)
+      - alpha net (après coûts ET dérive) > 0 avec borne basse du bootstrap > 0
+      - encore > 0 sous coûts de stress
+      - alpha positif sur au moins 75 % des plis
+      - net > 0 sur les titres jamais vus
+    """
     if not s_all or not np.isfinite(s_all["t_stat"]):
         return False
     ok = (
-        s_all["t_stat"] > 2
-        and s_all["net_bps"] > 0
+        s_all["t_stat"] > T_CRIT
+        and s_all["alpha_net_ci"][0] > 0
+        and s_all["net_stress_bps"] > 0
         and s_all["folds_positive"] >= int(np.ceil(0.75 * s_all["n_folds"]))
     )
     if s_hold:
@@ -404,9 +468,11 @@ def fmt(s):
     if s is None:
         return "—"
     return (
-        f"IC {s['ic']:+.3f} (t={s['t_stat']:+.1f}, {s['n_days']} jours) | {s['trades']:>5} trades | "
+        f"IC {s['ic']:+.3f} (t={s['t_stat']:+.1f}, {s['n_days']} j) | {s['trades']:>5} trades | "
         f"brut {s['gross_bps']:+6.1f} coût {s['cost_bps']:5.1f} net {s['net_bps']:+6.1f} bps | "
-        f"net {s['net_usd']:+9.0f}$ | plis>0 {s['folds_positive']}/{s['n_folds']}"
+        f"alpha net {s['alpha_net_bps']:+6.1f} [{s['alpha_net_ci'][0]:+.1f}; {s['alpha_net_ci'][1]:+.1f}] | "
+        f"stress {s['net_stress_bps']:+6.1f} | Sharpe {s['sharpe_daily']:+.2f} | "
+        f"DD {s['max_drawdown_usd']:+.0f}$ | net {s['net_usd']:+9.0f}$ | plis>0 {s['folds_positive']}/{s['n_folds']}"
     )
 
 
@@ -420,9 +486,8 @@ def scale_fit(tr):
 
 def walk_forward():
     results, curves = {}, {}
-    all_mask = ~np.isin(
-        np.arange(D["n_sym"]), [D["names"].index(s) for s in D["hold_names"]]
-    )
+    hold_ids = [D["names"].index(s) for s in D["hold_names"]]
+    all_mask = ~np.isin(np.arange(D["n_sym"]), hold_ids)
     hold_mask = ~all_mask
     tgt_mask = np.zeros(D["n_sym"], dtype=bool)
     if TARGET_SYMBOL in D["names"]:
@@ -445,6 +510,7 @@ def walk_forward():
             y = D[f"y{H}"]
             ztr = (y[tr] / sig[D["sym"][tr]]).astype(np.float32)
             zva = (y[va] / sig[D["sym"][va]]).astype(np.float32)
+            zte_true = y[te] / sig[D["sym"][te]]
             Xtr = apply_scaler(D["X"][tr], mean, scale)
             Xva = apply_scaler(D["X"][va], mean, scale)
             Xte = apply_scaler(D["X"][te], mean, scale)
@@ -457,15 +523,24 @@ def walk_forward():
                 ).flatten(),
             }
             for name, fn in predictors.items():
-                pva = fn(Xva) * sig[D["sym"][va]]  # rendement prédit (fraction)
+                pva = fn(Xva) * sig[D["sym"][va]]
                 thr = max(float(np.quantile(pva, 1 - TOP_FRAC)), 0.0)
-                pte = fn(Xte) * sig[D["sym"][te]]
-                folds[name].append({"te": te, "pred": pte, "thr": thr})
+                zte = fn(Xte)
+                folds[name].append(
+                    {
+                        "te": te,
+                        "z": zte,
+                        "zy": zte_true,
+                        "pred": zte * sig[D["sym"][te]],  # rendement prédit (fraction)
+                        "thr": thr,
+                    }
+                )
             print(f"    pli terminé en {time.time() - t_start:.0f}s")
 
         results[H], curves[H] = {}, {}
         print(
-            f"\n--- Résultats horizon {H} ({ORDER_QTY} actions, plan {PLAN}, slippage {SLIPPAGE_BPS} bps/côté) ---"
+            f"\n--- Résultats horizon {H} ({ORDER_QTY} actions, plan {PLAN}, slippage {SLIPPAGE_BPS} bps/côté, "
+            f"stress x{STRESS_MULT:g}, seuil t={T_CRIT:.2f}) ---"
         )
         for name in ("ridge", "transformer"):
             if not folds[name]:
@@ -482,7 +557,7 @@ def walk_forward():
                 "target": s_tgt,
                 "edge": edge,
             }
-            curves[H][name] = s_all["net_curve"] if s_all else []
+            curves[H][name] = s_all["daily"] if s_all else None
             print(f"{name:>12} | titres d'entraînement : {fmt(s_all)}")
             if s_hold:
                 print(
@@ -491,23 +566,31 @@ def walk_forward():
             if s_tgt:
                 print(f"{'':>12} | {TARGET_SYMBOL} seul : {fmt(s_tgt)}")
             print(
-                f"{'':>12} | prix moyen d'un trade au hasard : {s_all['uncond_bps']:+.1f} bps  -> EDGE DÉMONTRÉ : {'OUI' if edge else 'NON'}"
+                f"{'':>12} | rendement moyen d'un trade au hasard : {s_all['uncond_bps']:+.1f} bps"
+                f"  -> EDGE DÉMONTRÉ : {'OUI' if edge else 'NON'}"
             )
     return results, curves
 
 
 def plot_curves(curves):
+    """Courbe de capital chronologique : P&L journalier cumulé en dollars."""
     fig, axes = plt.subplots(
         1, max(len(curves), 1), figsize=(6 * max(len(curves), 1), 4), squeeze=False
     )
     for ax, (H, c) in zip(axes[0], curves.items()):
-        for name, net in c.items():
-            ax.plot(np.cumsum(net), label=name)
-        ax.set_title(f"Horizon {H} barres — net cumulé (bps, somme des trades)")
-        ax.set_xlabel("trade #")
+        for name, daily in c.items():
+            if daily is not None and len(daily):
+                ax.plot(daily.index.to_numpy(), daily.cumsum().to_numpy(), label=name)
+        ax.axhline(0, color="gray", lw=0.5)
+        ax.set_title(f"Horizon {H} barres — P&L net cumulé par jour ($)")
+        ax.set_xlabel("jour de bourse (indice)")
         ax.legend()
     plt.tight_layout()
     plt.savefig("walk_forward.png", dpi=130)
+
+
+def strip(d):
+    return {k: v for k, v in d.items() if k not in DROP_KEYS}
 
 
 # ===================== 6. Modèle final =====================
@@ -515,7 +598,7 @@ def train_final(H, wf):
     print(
         f"\n######## Entraînement final, horizon {H} barres ({len(D['names'])} symboles) ########"
     )
-    tr, va, _, train_end = split(H, None, include_holdout=True)  # tout l'univers
+    tr, va, _, train_end = split(H, None, include_holdout=True)
     mean, scale = scale_fit(tr)
     sig = symbol_sigma(H, train_end)
     y = D[f"y{H}"]
@@ -537,15 +620,11 @@ def train_final(H, wf):
         r = wf[H]["transformer"]
         edge = r["edge"]
         wf_summary = {
-            k: (
-                {kk: vv for kk, vv in r[k].items() if kk != "net_curve"}
-                if r[k]
-                else None
-            )
-            for k in ("all", "holdout", "target")
+            k: (strip(r[k]) if r[k] else None) for k in ("all", "holdout", "target")
         }
     meta = {
-        "version": "basket-v1",
+        "version": "basket-v2",
+        "execution": "signal à la clôture de la barre e, entrée open[e+1], sortie open[e+1+H]",
         "horizon_bars": H,
         "window": WINDOW,
         "n_raw_bars": N_RAW,
@@ -562,7 +641,7 @@ def train_final(H, wf):
             "plan": PLAN,
             "slippage_bps_per_side": SLIPPAGE_BPS,
         },
-        "edge_demonstrated": edge,  # None = walk-forward non lancé dans cette exécution
+        "edge_demonstrated": edge,
         "walk_forward": wf_summary,
         "symbols": D["names"],
     }
@@ -609,11 +688,7 @@ if __name__ == "__main__":
                 {
                     str(H): {
                         m: {
-                            k: (
-                                {kk: vv for kk, vv in v.items() if kk != "net_curve"}
-                                if isinstance(v, dict)
-                                else v
-                            )
+                            k: (strip(v) if isinstance(v, dict) else v)
                             for k, v in r.items()
                         }
                         for m, r in res.items()
