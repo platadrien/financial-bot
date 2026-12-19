@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: trading
+resources:
+  - namespace.yaml
+  - model-api.yaml
+  - ib-gateway.yaml
+  - bot-nvda.yaml
+  - networkpolicies.yaml
+# Adresse de ton registre local (IP du laptop sur le LAN) et tag des images.
+# Doit correspondre à scripts/build_push.sh et à /etc/rancher/k3s/registries.yaml.
+images:
+  - name: model-api
+    newName: 192.168.1.10:5001/model-api
+    newTag: v1
+  - name: trading-bot
+    newName: 192.168.1.10:5001/trading-bot
+    newTag: v1
