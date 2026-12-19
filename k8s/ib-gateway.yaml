@@ -1,0 +1,52 @@
+# IB Gateway (paper). Épinglé sur le laptop (amd64) : je n'ai pas vérifié que l'image
+# gnzsnz/ib-gateway existe en arm64 ; à retirer le nodeSelector seulement si tu l'as vérifié.
+# Identifiants : Secret "ib-credentials" créé à la main (voir README), jamais dans git.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ib-gateway
+  labels: { app: ib-gateway }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }   # une seule session IBKR à la fois sur le même compte
+  selector:
+    matchLabels: { app: ib-gateway }
+  template:
+    metadata:
+      labels: { app: ib-gateway }
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      containers:
+        - name: ib-gateway
+          image: ghcr.io/gnzsnz/ib-gateway:stable   # "stable" : pas de changement de version surprise
+          ports:
+            - { name: api-paper, containerPort: 4004 }
+          env:
+            - name: TWS_USERID
+              valueFrom: { secretKeyRef: { name: ib-credentials, key: TWS_USERID } }
+            - name: TWS_PASSWORD
+              valueFrom: { secretKeyRef: { name: ib-credentials, key: TWS_PASSWORD } }
+            - { name: TRADING_MODE, value: paper }
+            - { name: AUTO_RESTART_TIME, value: "11:59 PM" }
+            - { name: TWOFA_TIMEOUT_ACTION, value: restart }
+            - { name: TIME_ZONE, value: Europe/Paris }
+          readinessProbe:
+            tcpSocket: { port: 4004 }
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            failureThreshold: 20
+          resources:
+            requests: { cpu: 200m, memory: 768Mi }
+            limits: { cpu: "1", memory: 1536Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ib-gateway
+  labels: { app: ib-gateway }
+spec:
+  type: ClusterIP               # JAMAIS exposé hors du cluster
+  selector: { app: ib-gateway }
+  ports:
+    - { name: api-paper, port: 4004, targetPort: api-paper }

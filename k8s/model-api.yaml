@@ -1,0 +1,71 @@
+# API d'inférence ONNX. Image multi-arch : peut tourner sur le Pi (arm64) ou le laptop (amd64).
+# Le modèle (.onnx) et meta.json viennent du ConfigMap "model-files" (voir README).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-api
+  labels: { app: model-api }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: model-api }
+  template:
+    metadata:
+      labels: { app: model-api }
+    spec:
+      # Préfère le Pi (garde le laptop libre pour Nextcloud) mais peut retomber sur le laptop.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - { key: kubernetes.io/arch, operator: In, values: [arm64] }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: model-api
+          image: model-api            # remplacé par kustomization.yaml (registre + tag)
+          ports:
+            - { name: http, containerPort: 5000 }
+          env:
+            - { name: MODEL_PATH, value: /app/models/intraday_transformer.onnx }
+            - { name: META_PATH, value: /app/models/meta.json }
+            # - { name: THRESHOLD_BPS, value: "5" }   # surcharge le seuil du meta.json
+          volumeMounts:
+            - { name: model-files, mountPath: /app/models, readOnly: true }
+            - { name: tmp, mountPath: /tmp }           # gunicorn y écrit ses fichiers de heartbeat
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+      volumes:
+        - name: model-files
+          configMap: { name: model-files }
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-api
+  labels: { app: model-api }
+spec:
+  type: ClusterIP               # JAMAIS exposé hors du cluster
+  selector: { app: model-api }
+  ports:
+    - { name: http, port: 5000, targetPort: http }

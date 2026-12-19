@@ -1,0 +1,30 @@
+# Image multi-architecture (linux/amd64 + linux/arm64) pour l'API d'inférence ONNX.
+# Contexte de build = RACINE du repo :
+#   docker buildx build --platform linux/amd64,linux/arm64 -f model_api/Dockerfile.onnx \
+#       -t <registre>/model-api:<tag> --push .
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+# libgomp1 : requis par certaines roues onnxruntime sur images slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY model_api/requirements-onnx.txt ./requirements.txt
+RUN pip install -r requirements.txt
+
+# Uniquement ce qui est nécessaire : le calcul des features (pas costs.py, pas torch_model.py)
+COPY tools/__init__.py tools/features.py ./tools/
+COPY model_api/__init__.py model_api/api_model_onnx.py ./model_api/
+
+RUN useradd --create-home --uid 1000 app
+USER app
+
+EXPOSE 5000
+# /app/models (modèle .onnx + meta.json) est monté en lecture seule par Kubernetes
+CMD ["gunicorn", "-w", "1", "--threads", "4", "-b", "0.0.0.0:5000", "--access-logfile", "-", "model_api.api_model_onnx:app"]

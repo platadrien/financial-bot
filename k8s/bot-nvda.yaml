@@ -1,0 +1,70 @@
+# Un bot = UN symbole. Pour en ajouter un (le symbole doit être dans l'univers d'entraînement) :
+#   sed 's/nvda/aapl/g; s/NVDA/AAPL/g; s/"10"/"11"/' bot-nvda.yaml > bot-aapl.yaml
+# puis ajoute bot-aapl.yaml dans kustomization.yaml. IB_CLIENT_ID doit être UNIQUE par bot.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bot-nvda-state
+  labels: { app: bot-nvda }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path   # défaut de k3s : le volume reste sur le nœud où le pod a démarré
+  resources:
+    requests: { storage: 1Gi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bot-nvda
+  labels: { app: bot-nvda, component: bot }
+spec:
+  replicas: 1                    # NE JAMAIS mettre > 1 : deux bots = doublons d'ordres
+  strategy: { type: Recreate }   # jamais deux pods en parallèle pendant une mise à jour
+  selector:
+    matchLabels: { app: bot-nvda }
+  template:
+    metadata:
+      labels: { app: bot-nvda, component: bot }
+    spec:
+      terminationGracePeriodSeconds: 45
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - { key: kubernetes.io/arch, operator: In, values: [arm64] }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000            # le volume /data doit être inscriptible par l'utilisateur "app"
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: bot
+          image: trading-bot     # remplacé par kustomization.yaml (registre + tag)
+          env:
+            - { name: SYMBOL, value: NVDA }
+            - { name: IB_CLIENT_ID, value: "10" }       # UNIQUE par bot
+            - { name: IB_HOST, value: ib-gateway }
+            - { name: IB_PORT, value: "4004" }          # paper
+            - { name: MODEL_API_URL, value: "http://model-api:5000" }
+            - { name: STATE_DIR, value: /data }
+            # false = dry-run : trades SIMULÉS, aucun ordre envoyé. À laisser ainsi :
+            # le walk-forward n'a démontré aucun edge.
+            - { name: ORDERS_ENABLED, value: "false" }
+            - { name: ORDER_QTY, value: "100" }
+            - { name: MAX_POSITION, value: "100" }
+            - { name: COMMISSION_PLAN, value: tiered }
+            - { name: SLIPPAGE_BPS, value: "2" }
+            # LIVE_CONFIRM volontairement absent : ne pas ajouter pour un compte réel.
+          volumeMounts:
+            - { name: state, mountPath: /data }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+      volumes:
+        - name: state
+          persistentVolumeClaim: { claimName: bot-nvda-state }
